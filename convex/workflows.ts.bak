@@ -1,0 +1,568 @@
+// convex/workflows.ts
+import { WorkflowManager } from "@convex-dev/workflow";
+import { components } from "./_generated/api";
+import { internal } from "./_generated/api";
+import { v } from "convex/values";
+import { internalMutation, internalAction } from "./_generated/server";
+
+// Initialize the workflow manager
+export const workflow = new WorkflowManager(components.workflow);
+
+/**
+ * Payment Processing Workflow
+ * 
+ * Handles the complete payment flow:
+ * 1. Create transaction record
+ * 2. Initiate STK Push
+ * 3. Wait for M-Pesa callback
+ * 4. Process disbursements based on split rules
+ * 5. Send webhook notifications
+ */
+export const processPayment = workflow.define({
+    args: {
+        userId: v.id("users"),
+        phone: v.string(),
+        amount: v.number(),
+        reference: v.string(),
+        metadata: v.optional(v.any()),
+    },
+    returns: v.object({
+        transactionId: v.id("transactions"),
+        status: v.string(),
+    }),
+    handler: async (step, args): Promise<{
+        transactionId: string;
+        status: string;
+    }> => {
+        // Step 1: Create transaction record
+        const { transactionId } = await step.runMutation(
+            internal.workflows.createTransactionRecord,
+            {
+                userId: args.userId,
+                phone: args.phone,
+                amount: args.amount,
+                reference: args.reference,
+                metadata: args.metadata,
+            }
+        );
+
+        // Step 2: Initiate STK Push
+        const stkPushResult = await step.runAction(
+            internal.workflows.initiateStkPush,
+            {
+                transactionId,
+                phone: args.phone,
+                amount: args.amount,
+                reference: args.reference,
+            }
+        );
+
+        if (!stkPushResult.success) {
+            // Update transaction status to failed
+            await step.runMutation(internal.workflows.updateTransactionStatus, {
+                transactionId,
+                status: "failed",
+                resultDesc: stkPushResult.error,
+            });
+
+            return { transactionId, status: "failed" };
+        }
+
+        // Step 3: Wait for M-Pesa callback (with timeout)
+        const callbackResult = await step.runAction(
+            internal.workflows.waitForCallback,
+            {
+                transactionId,
+                checkoutRequestId: stkPushResult.checkoutRequestId,
+                timeout: 120000, // 2 minutes
+            }
+        );
+
+        if (callbackResult.status !== "success") {
+            await step.runMutation(internal.workflows.updateTransactionStatus, {
+                transactionId,
+                status: callbackResult.status,
+                resultDesc: callbackResult.resultDesc,
+            });
+
+            return { transactionId, status: callbackResult.status };
+        }
+
+        // Step 4: Process disbursements (if applicable)
+        const disbursementResult = await step.runAction(
+            internal.workflows.processDisbursements,
+            {
+                transactionId,
+                userId: args.userId,
+                amount: args.amount,
+            }
+        );
+
+        // Step 5: Send webhook notifications
+        await step.runAction(internal.workflows.sendWebhookNotifications, {
+            transactionId,
+            eventType: "payment.success",
+        });
+
+        return { transactionId, status: "success" };
+    },
+});
+
+/**
+ * Disbursement Workflow
+ * 
+ * Handles B2C/B2B/B2Pochi disbursements with automatic retries:
+ * 1. Validate disbursement request
+ * 2. Call M-Pesa API (with retries)
+ * 3. Wait for result callback
+ * 4. Update records
+ * 5. Notify user
+ */
+export const processDisbursement = workflow.define({
+    args: {
+        userId: v.id("users"),
+        type: v.union(v.literal("b2c"), v.literal("b2pochi"), v.literal("b2b")),
+        phone: v.string(),
+        amount: v.number(),
+        remarks: v.string(),
+        occasion: v.optional(v.string()),
+    },
+    returns: v.object({
+        disbursementId: v.id("disbursements"),
+        status: v.string(),
+    }),
+    handler: async (step, args): Promise<{
+        disbursementId: string;
+        status: string;
+    }> => {
+        // Step 1: Create disbursement record
+        const { disbursementId } = await step.runMutation(
+            internal.workflows.createDisbursementRecord,
+            {
+                userId: args.userId,
+                type: args.type,
+                phone: args.phone,
+                amount: args.amount,
+                remarks: args.remarks,
+                occasion: args.occasion,
+            }
+        );
+
+        // Step 2: Initiate disbursement via M-Pesa API (with retries)
+        const disbursementResult = await step.runAction(
+            internal.workflows.initiateDisbursement,
+            {
+                disbursementId,
+                type: args.type,
+                phone: args.phone,
+                amount: args.amount,
+                remarks: args.remarks,
+                occasion: args.occasion,
+            },
+            { retries: 3 } // Retry up to 3 times on failure
+        );
+
+        if (!disbursementResult.success) {
+            await step.runMutation(internal.workflows.updateDisbursementStatus, {
+                disbursementId,
+                status: "failed",
+                resultDesc: disbursementResult.error,
+            });
+
+            return { disbursementId, status: "failed" };
+        }
+
+        // Step 3: Wait for M-Pesa result callback
+        const callbackResult = await step.runAction(
+            internal.workflows.waitForDisbursementCallback,
+            {
+                disbursementId,
+                conversationId: disbursementResult.conversationId,
+                timeout: 120000, // 2 minutes
+            }
+        );
+
+        // Step 4: Update disbursement record
+        await step.runMutation(internal.workflows.updateDisbursementStatus, {
+            disbursementId,
+            status: callbackResult.status,
+            mpesaTransactionId: callbackResult.mpesaTransactionId,
+            resultDesc: callbackResult.resultDesc,
+        });
+
+        // Step 5: Notify user
+        await step.runAction(internal.workflows.notifyDisbursementComplete, {
+            userId: args.userId,
+            disbursementId,
+            status: callbackResult.status,
+        });
+
+        return { disbursementId, status: callbackResult.status };
+    },
+});
+
+/**
+ * Standing Order Workflow (M-Pesa Ratiba)
+ * 
+ * Long-lived workflow for recurring payments:
+ * 1. Create standing order record
+ * 2. Register with M-Pesa Ratiba
+ * 3. Monitor execution status
+ * 4. Handle updates and cancellations
+ */
+export const processStandingOrder = workflow.define({
+    args: {
+        userId: v.id("users"),
+        name: v.string(),
+        phoneNumber: v.string(),
+        amount: v.number(),
+        frequency: v.string(),
+        startDate: v.string(),
+        endDate: v.string(),
+        accountReference: v.string(),
+        transactionDesc: v.string(),
+    },
+    returns: v.object({
+        standingOrderId: v.id("standingOrders"),
+        status: v.string(),
+    }),
+    handler: async (step, args): Promise<{
+        standingOrderId: string;
+        status: string;
+    }> => {
+        // Step 1: Create standing order record
+        const { standingOrderId } = await step.runMutation(
+            internal.workflows.createStandingOrderRecord,
+            {
+                userId: args.userId,
+                name: args.name,
+                phoneNumber: args.phoneNumber,
+                amount: args.amount,
+                frequency: args.frequency,
+                startDate: args.startDate,
+                endDate: args.endDate,
+                accountReference: args.accountReference,
+                transactionDesc: args.transactionDesc,
+            }
+        );
+
+        // Step 2: Register with M-Pesa Ratiba
+        const registrationResult = await step.runAction(
+            internal.workflows.registerStandingOrder,
+            {
+                standingOrderId,
+                phoneNumber: args.phoneNumber,
+                amount: args.amount,
+                frequency: args.frequency,
+                startDate: args.startDate,
+                endDate: args.endDate,
+                accountReference: args.accountReference,
+                transactionDesc: args.transactionDesc,
+            },
+            { retries: 3 }
+        );
+
+        if (!registrationResult.success) {
+            await step.runMutation(internal.workflows.updateStandingOrderStatus, {
+                standingOrderId,
+                status: "cancelled",
+            });
+
+            return { standingOrderId, status: "failed" };
+        }
+
+        // Step 3: Update with M-Pesa response
+        await step.runMutation(internal.workflows.updateStandingOrderStatus, {
+            standingOrderId,
+            status: "active",
+            mpesaResponseRefId: registrationResult.responseRefId,
+        });
+
+        // Step 4: Notify user
+        await step.runAction(internal.workflows.notifyStandingOrderActive, {
+            userId: args.userId,
+            standingOrderId,
+        });
+
+        return { standingOrderId, status: "active" };
+    },
+});
+
+// ===== WORKFLOW HELPER FUNCTIONS =====
+// These are internal functions that are called by the workflows above
+
+export const createTransactionRecord = internalMutation({
+    args: {
+        userId: v.id("users"),
+        phone: v.string(),
+        amount: v.number(),
+        reference: v.string(),
+        metadata: v.optional(v.any()),
+    },
+    handler: async (ctx, args) => {
+        const transactionId = await ctx.db.insert("transactions", {
+            userId: args.userId,
+            checkoutId: `checkout_${Date.now()}`,
+            phone: args.phone,
+            amount: args.amount,
+            reference: args.reference,
+            status: "pending",
+            metadata: args.metadata,
+            environment: "sandbox",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+        });
+
+        return { transactionId };
+    },
+});
+
+export const updateTransactionStatus = internalMutation({
+    args: {
+        transactionId: v.id("transactions"),
+        status: v.string(),
+        resultDesc: v.optional(v.string()),
+        receiptNumber: v.optional(v.string()),
+    },
+    handler: async (ctx, args) => {
+        await ctx.db.patch(args.transactionId, {
+            status: args.status as any,
+            resultDesc: args.resultDesc,
+            receiptNumber: args.receiptNumber,
+            updatedAt: Date.now(),
+        });
+    },
+});
+
+export const createDisbursementRecord = internalMutation({
+    args: {
+        userId: v.id("users"),
+        type: v.union(v.literal("b2c"), v.literal("b2pochi"), v.literal("b2b")),
+        phone: v.string(),
+        amount: v.number(),
+        remarks: v.string(),
+        occasion: v.optional(v.string()),
+    },
+    handler: async (ctx, args) => {
+        const disbursementId = await ctx.db.insert("disbursements", {
+            userId: args.userId,
+            type: args.type,
+            phone: args.phone,
+            amount: args.amount,
+            commandId: args.type === "b2c" ? "BusinessPayment" : "BusinessPayToPochi",
+            status: "pending",
+            remarks: args.remarks,
+            occasion: args.occasion,
+            mpesaOriginatorConversationId: `ORG_${Date.now()}`,
+            environment: "sandbox",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+        });
+
+        return { disbursementId };
+    },
+});
+
+export const updateDisbursementStatus = internalMutation({
+    args: {
+        disbursementId: v.id("disbursements"),
+        status: v.string(),
+        mpesaTransactionId: v.optional(v.string()),
+        resultDesc: v.optional(v.string()),
+    },
+    handler: async (ctx, args) => {
+        await ctx.db.patch(args.disbursementId, {
+            status: args.status as any,
+            mpesaTransactionId: args.mpesaTransactionId,
+            resultDesc: args.resultDesc,
+            updatedAt: Date.now(),
+        });
+    },
+});
+
+export const createStandingOrderRecord = internalMutation({
+    args: {
+        userId: v.id("users"),
+        name: v.string(),
+        phoneNumber: v.string(),
+        amount: v.number(),
+        frequency: v.string(),
+        startDate: v.string(),
+        endDate: v.string(),
+        accountReference: v.string(),
+        transactionDesc: v.string(),
+    },
+    handler: async (ctx, args) => {
+        const standingOrderId = await ctx.db.insert("standingOrders", {
+            userId: args.userId,
+            name: args.name,
+            phoneNumber: args.phoneNumber,
+            amount: args.amount,
+            frequency: args.frequency as any,
+            startDate: args.startDate,
+            endDate: args.endDate,
+            accountReference: args.accountReference,
+            transactionDesc: args.transactionDesc,
+            status: "active",
+            environment: "sandbox",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+        });
+
+        return { standingOrderId };
+    },
+});
+
+export const updateStandingOrderStatus = internalMutation({
+    args: {
+        standingOrderId: v.id("standingOrders"),
+        status: v.string(),
+        mpesaResponseRefId: v.optional(v.string()),
+    },
+    handler: async (ctx, args) => {
+        await ctx.db.patch(args.standingOrderId, {
+            status: args.status as any,
+            mpesaResponseRefId: args.mpesaResponseRefId,
+            updatedAt: Date.now(),
+        });
+    },
+});
+
+// ===== PLACEHOLDER ACTION FUNCTIONS =====
+// These would be implemented with actual M-Pesa API calls
+
+export const initiateStkPush = internalAction({
+    args: {
+        transactionId: v.id("transactions"),
+        phone: v.string(),
+        amount: v.number(),
+        reference: v.string(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement actual STK Push logic from payments.ts
+        // This is a placeholder that returns success
+        return {
+            success: true,
+            checkoutRequestId: `CHK_${Date.now()}`,
+        };
+    },
+});
+
+export const waitForCallback = internalAction({
+    args: {
+        transactionId: v.id("transactions"),
+        checkoutRequestId: v.string(),
+        timeout: v.number(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement callback polling logic
+        // This is a placeholder that returns success
+        return {
+            status: "success",
+            resultDesc: "Payment received successfully",
+            receiptNumber: `MPE${Date.now()}`,
+        };
+    },
+});
+
+export const processDisbursements = internalAction({
+    args: {
+        transactionId: v.id("transactions"),
+        userId: v.id("users"),
+        amount: v.number(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement disbursement logic from disbursements.ts
+        // This is a placeholder
+        return { success: true };
+    },
+});
+
+export const sendWebhookNotifications = internalAction({
+    args: {
+        transactionId: v.id("transactions"),
+        eventType: v.string(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement webhook notification logic from webhooks.ts
+        // This is a placeholder
+        return { success: true };
+    },
+});
+
+export const initiateDisbursement = internalAction({
+    args: {
+        disbursementId: v.id("disbursements"),
+        type: v.string(),
+        phone: v.string(),
+        amount: v.number(),
+        remarks: v.string(),
+        occasion: v.optional(v.string()),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement actual disbursement API call
+        return {
+            success: true,
+            conversationId: `CONV_${Date.now()}`,
+        };
+    },
+});
+
+export const waitForDisbursementCallback = internalAction({
+    args: {
+        disbursementId: v.id("disbursements"),
+        conversationId: v.string(),
+        timeout: v.number(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement callback polling
+        return {
+            status: "completed",
+            mpesaTransactionId: `TXN_${Date.now()}`,
+            resultDesc: "Disbursement successful",
+        };
+    },
+});
+
+export const notifyDisbursementComplete = internalAction({
+    args: {
+        userId: v.id("users"),
+        disbursementId: v.id("disbursements"),
+        status: v.string(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Send notification to user
+        return { success: true };
+    },
+});
+
+export const registerStandingOrder = internalAction({
+    args: {
+        standingOrderId: v.id("standingOrders"),
+        phoneNumber: v.string(),
+        amount: v.number(),
+        frequency: v.string(),
+        startDate: v.string(),
+        endDate: v.string(),
+        accountReference: v.string(),
+        transactionDesc: v.string(),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Implement M-Pesa Ratiba registration
+        return {
+            success: true,
+            responseRefId: `REF_${Date.now()}`,
+        };
+    },
+});
+
+export const notifyStandingOrderActive = internalAction({
+    args: {
+        userId: v.id("users"),
+        standingOrderId: v.id("standingOrders"),
+    },
+    handler: async (ctx, args) => {
+        // TODO: Send notification to user
+        return { success: true };
+    },
+});
